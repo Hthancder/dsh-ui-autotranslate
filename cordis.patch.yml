@@ -1,0 +1,42 @@
+# The translator service is shipped with DSH but opt-in. Mount it for the
+# anonymous Google/Bing routes; this plugin adds its own provider fallback.
+- insert:
+    - id: all-over-chinese-to-vietnamese-translator
+      name: '@deepseek-ai/dsh-experimental-translator'
+      config: {}
+
+    - id: all-over-chinese-to-vietnamese
+      name: 'dsh-all-over-chinese-to-vietnamese'
+      config:
+        enabled: true
+        targetLanguage: vi
+        sourceLanguage: auto
+        providers:
+          - bing
+          - google
+          - llm
+          - mymemory
+        maxBatch: 60
+        maxChars: 800
+        concurrency: 4
+        debounceMs: 180
+        batchDelayMs: 70
+        cacheEnabled: true
+        cacheMaxEntries: 5000
+        cacheTtlHours: 720
+        translateAssistant: true
+        translateAttributes: true
+        translateIframes: true
+        httpTimeoutMs: 10000
+        libreEndpoint: ''
+        glossaryExtra: ''
+        llmProvider: ''
+        llmModel: ''
+        llmTemperature: 0
+        llmMaxTokens: 4096
+        customBaseUrl: ''
+        customModel: ''
+        customTemperature: 0.2
+        customMaxTokens: 4096
+        customTimeoutMs: 60000
+        customPrompt: ''

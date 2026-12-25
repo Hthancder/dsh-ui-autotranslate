@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSH UI AutoTranslate — All languages to Vietnamese",
+    "description": "Automatically detects and translates text in any language other than Vietnamese across the DSH interface and the assistant's replies. Includes an in-page settings panel, DSH current-provider/model selection, custom OpenAI-compatible provider setup with model fetching and secure API-key storage, a customizable AI translation prompt, automatic fallback (Bing, Google, MyMemory, LibreTranslate), a custom glossary, and persistent cache."
+  }
+}

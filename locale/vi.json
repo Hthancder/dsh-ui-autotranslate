@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSH UI AutoTranslate — Dịch mọi ngôn ngữ → Việt",
+    "description": "Tự động nhận diện và dịch mọi ngôn ngữ không phải tiếng Việt trong giao diện DSH và câu trả lời của trợ lý sang tiếng Việt. Có bảng cài đặt ngay trên trang, chọn provider/model hiện tại của DSH, cấu hình custom provider OpenAI-compatible kèm lấy danh sách model và lưu API key an toàn, prompt dịch AI tùy chỉnh, tự chuyển dịch vụ dự phòng (Bing, Google, MyMemory, LibreTranslate), thuật ngữ tùy chỉnh và bộ nhớ đệm bền vững."
+  }
+}

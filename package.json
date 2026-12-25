@@ -1,0 +1,47 @@
+{
+  "name": "dsh-all-over-chinese-to-vietnamese",
+  "version": "2.3.0",
+  "private": false,
+  "description": "Tự động dịch mọi ngôn ngữ không phải tiếng Việt trong toàn bộ giao diện DSH và nội dung trợ lý sang tiếng Việt. Hỗ trợ provider hiện tại của DSH, custom provider OpenAI-compatible, prompt dịch AI tùy chỉnh, bảng cài đặt, nhiều dịch vụ dự phòng và bộ nhớ đệm bền vững.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Abdelrhman Bishr (Vietnamese edition)",
+  "homepage": "https://github.com/Hthancder/dsh-ui-autotranslate#readme",
+  "bugs": {
+    "url": "https://github.com/Hthancder/dsh-ui-autotranslate/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Hthancder/dsh-ui-autotranslate.git"
+  },
+  "keywords": ["dsh", "dsh-plugin", "translation", "vietnamese", "localization"],
+  "icon": "./icon.png",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.png",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "detect.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.png",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": []
+    }
+  }
+}
