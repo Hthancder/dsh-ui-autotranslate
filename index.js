@@ -10,6 +10,8 @@ const API_PATH = '/api/all-over-chinese-to-vietnamese'
 const PLUGIN_ID = 'dsh-all-over-chinese-to-vietnamese'
 const CREDENTIAL_KEY = 'all-over-chinese-to-vietnamese/custom-provider'
 const ALLOWED_PROVIDERS = ['bing', 'google', 'llm', 'custom', 'mymemory', 'libre']
+const MAX_EXCLUDED_TEXTS = 500
+const MAX_EXCLUDED_SELECTORS = 200
 const DEFAULTS = Object.freeze({
   enabled: true,
   targetLanguage: 'vi',
@@ -220,6 +222,35 @@ function parseGlossary(extra) {
   return map
 }
 
+function normalizeExcludedText(value) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim()
+}
+
+export function sanitizeExclusions(input = {}) {
+  const source = input && typeof input === 'object' ? input : {}
+  const texts = []
+  const selectors = []
+  const seenTexts = new Set()
+  const seenSelectors = new Set()
+  for (const value of Array.isArray(source.texts) ? source.texts : []) {
+    if (typeof value !== 'string') continue
+    const text = normalizeExcludedText(value).slice(0, 4000)
+    if (!text || seenTexts.has(text)) continue
+    seenTexts.add(text)
+    texts.push(text)
+    if (texts.length >= MAX_EXCLUDED_TEXTS) break
+  }
+  for (const value of Array.isArray(source.selectors) ? source.selectors : []) {
+    if (typeof value !== 'string') continue
+    const selector = value.replace(/[\r\n]+/g, ' ').trim().slice(0, 1000)
+    if (!selector || seenSelectors.has(selector)) continue
+    seenSelectors.add(selector)
+    selectors.push(selector)
+    if (selectors.length >= MAX_EXCLUDED_SELECTORS) break
+  }
+  return { texts, selectors }
+}
+
 function applyGlossary(text, glossary) {
   if (!text) return text
   let changed = false
@@ -288,6 +319,42 @@ function statusPath() {
 
 function activityPath() {
   return join(dshHome(), 'all-over-chinese-to-vietnamese-client.log')
+}
+
+function exclusionsPath() {
+  return join(dshHome(), 'all-over-chinese-to-vietnamese-exclusions.json')
+}
+
+let exclusionStore = { texts: [], selectors: [] }
+let exclusionLoadPromise = null
+let exclusionWriteChain = Promise.resolve()
+
+async function ensureExclusionsLoaded() {
+  if (!exclusionLoadPromise) {
+    exclusionLoadPromise = (async () => {
+      try {
+        const raw = JSON.parse(await readFile(exclusionsPath(), 'utf8'))
+        exclusionStore = sanitizeExclusions(raw)
+      } catch {
+        // No exclusions yet or a malformed file: start with an empty list.
+        exclusionStore = sanitizeExclusions({})
+      }
+      return exclusionStore
+    })()
+  }
+  return exclusionLoadPromise
+}
+
+function persistExclusions(next) {
+  exclusionWriteChain = exclusionWriteChain.catch(() => {}).then(async () => {
+    try {
+      await mkdir(dirname(exclusionsPath()), { recursive: true })
+      await writeFile(exclusionsPath(), `${JSON.stringify({ version: 1, ...next }, null, 2)}\n`, 'utf8')
+    } catch (error) {
+      throw error
+    }
+  })
+  return exclusionWriteChain
 }
 
 async function logActivity(line) {
@@ -824,6 +891,7 @@ function createHandler(ctx, settings, runtime, getSettings) {
           stats: runtime.stats,
           editable: Boolean(editor && ctx.fiber?.entry),
           languageGate: LANGUAGE_GATE_VERSION,
+          exclusions: { texts: [...exclusionStore.texts], selectors: [...exclusionStore.selectors] },
         },
       }, { headers: { 'Cache-Control': 'no-store' } })
     }
@@ -916,6 +984,27 @@ function createHandler(ctx, settings, runtime, getSettings) {
       return Response.json({ data: { ok: true, cacheSize: 0 } }, { headers: { 'Cache-Control': 'no-store' } })
     }
 
+    if (payload?.action === 'exclusions') {
+      return Response.json({
+        data: { texts: [...exclusionStore.texts], selectors: [...exclusionStore.selectors] },
+      }, { headers: { 'Cache-Control': 'no-store' } })
+    }
+
+    if (payload?.action === 'save-exclusions') {
+      const next = sanitizeExclusions(payload)
+      try {
+        await persistExclusions(next)
+        exclusionStore = next
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        return Response.json({ error: { message: `Could not save exclusions: ${message}` } }, { status: 500 })
+      }
+      logActivity(`save-exclusions ${next.texts.length}/${next.selectors.length}`)
+      return Response.json({
+        data: { texts: [...next.texts], selectors: [...next.selectors] },
+      }, { headers: { 'Cache-Control': 'no-store' } })
+    }
+
     if (payload?.action !== 'translate') {
       return Response.json({ error: { message: 'unsupported action' } }, { status: 400 })
     }
@@ -927,6 +1016,7 @@ function createHandler(ctx, settings, runtime, getSettings) {
       const text = item.trim()
       if (!text || text.length > current.maxChars || !shouldTranslate(text)) continue
       if (NON_TEXT.test(text)) continue
+      if (exclusionStore.texts.includes(normalizeExcludedText(text))) continue
       texts.push(text)
       if (texts.length >= current.maxBatch) break
     }
@@ -952,6 +1042,7 @@ export async function apply(ctx, config = {}) {
   // plugin with a fresh config; the route always answers while it reloads.
   let settings = initial
   await ensureCacheLoaded()
+  await ensureExclusionsLoaded()
   const runtime = createRuntime(ctx, settings)
   const disposeRoute = ctx.connection.fetch.register({
     path: API_PATH,
@@ -980,6 +1071,7 @@ async function writeProbe(ctx, settings, runtime) {
     providers: settings.providers,
     languageGate: LANGUAGE_GATE_VERSION,
     cache: { persistent: true, size: diskCache.size, maxEntries: settings.cacheMaxEntries, ttlHours: settings.cacheTtlHours },
+    exclusions: { texts: exclusionStore.texts.length, selectors: exclusionStore.selectors.length },
     stats: runtime.stats,
     at: new Date().toISOString(),
   }

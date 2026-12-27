@@ -43,6 +43,8 @@ window.__ModuleLoader__.load({
       customTimeoutMs: 60000,
       customPrompt: '',
     }
+    const MAX_EXCLUDED_TEXTS = 500
+    const MAX_EXCLUDED_SELECTORS = 200
     const PROVIDER_INFO = [
       ['bing', 'Bing', 'Miễn phí · không cần tài khoản'],
       ['google', 'Google', 'Miễn phí · không cần tài khoản'],
@@ -314,6 +316,10 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
         enabled: false,
         disposed: false,
         settings: { ...SETTINGS_DEFAULTS, providers: [...SETTINGS_DEFAULTS.providers] },
+        excludedTexts: [],
+        excludedTextSet: new Set(),
+        excludedSelectors: [],
+        excludedSelectorQuery: '',
       }
       // Plugin panels may render their whole UI inside a same-origin iframe
       // (dsh-mcp-connector does: <iframe src="/mcp-connector/ui/">). Those
@@ -326,6 +332,11 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
       // and the marker says whether this plugin already wrote it.
       const textApplied = new WeakMap()
       const attrApplied = new WeakMap()
+      // Original and translated values of everything this instance changed.
+      // They make manual restore possible and let an exclusion revert an
+      // already-translated DOM without touching unrelated text.
+      const translatedText = new WeakMap()
+      const translatedAttributes = new WeakMap()
       const timers = new WeakMap()
       // Translations are remembered for the lifetime of the page, per document:
       // a remount or a re-scan walks the whole tree again, and the same words
@@ -338,6 +349,7 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
       let deferTimer = null
       let flushTimer = null
       let flushing = false
+      let flushGeneration = 0
       let retryDelay = 120
       let persistTimer = null
       let ui = null
@@ -417,6 +429,238 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
         }
       }
 
+      function normalizeExclusionText(value) {
+        return String(value ?? '').replace(/\s+/g, ' ').trim()
+      }
+
+      function normalizeExclusionLists(texts, selectors) {
+        const nextTexts = []
+        const nextSelectors = []
+        const seenTexts = new Set()
+        const seenSelectors = new Set()
+        for (const raw of Array.isArray(texts) ? texts : []) {
+          if (typeof raw !== 'string') continue
+          const text = normalizeExclusionText(raw).slice(0, 4000)
+          if (!text || seenTexts.has(text)) continue
+          seenTexts.add(text)
+          nextTexts.push(text)
+          if (nextTexts.length >= MAX_EXCLUDED_TEXTS) break
+        }
+        for (const raw of Array.isArray(selectors) ? selectors : []) {
+          if (typeof raw !== 'string') continue
+          const selector = raw.replace(/[\r\n]+/g, ' ').trim().slice(0, 1000)
+          if (!selector || seenSelectors.has(selector)) continue
+          seenSelectors.add(selector)
+          nextSelectors.push(selector)
+          if (nextSelectors.length >= MAX_EXCLUDED_SELECTORS) break
+        }
+        return { texts: nextTexts, selectors: nextSelectors }
+      }
+
+      function isValidSelector(selector) {
+        if (typeof selector !== 'string' || !selector.trim()) return false
+        try {
+          document.querySelector(selector)
+          return true
+        } catch {
+          return false
+        }
+      }
+
+      function setExclusionsState(texts, selectors) {
+        const next = normalizeExclusionLists(texts, selectors)
+        state.excludedTexts = next.texts
+        state.excludedTextSet = new Set(next.texts)
+        state.excludedSelectors = next.selectors
+        state.excludedSelectorQuery = next.selectors.filter(isValidSelector).join(', ')
+      }
+
+      function isExcludedCore(core) {
+        return Boolean(core) && state.excludedTextSet.has(normalizeExclusionText(core))
+      }
+
+      function isExcludedElement(element) {
+        if (!element || element.nodeType !== 1) return false
+        const query = state.excludedSelectorQuery
+        if (!query) return false
+        try {
+          return element.closest(query) !== null
+        } catch {
+          for (const selector of state.excludedSelectors) {
+            try {
+              if (element.closest(selector) !== null) return true
+            } catch {
+              // A malformed selector is kept in the editable list but ignored.
+            }
+          }
+          return false
+        }
+      }
+
+      function sameExclusionList(left, right) {
+        if (left.length !== right.length) return false
+        const lookup = new Set(left)
+        return right.every((value) => lookup.has(value))
+      }
+
+      function forEachWatchedDocument(visit) {
+        const visited = new Set()
+        for (const doc of [document, ...frameObservers.keys()]) {
+          if (!doc || visited.has(doc) || !doc.documentElement) continue
+          visited.add(doc)
+          visit(doc)
+        }
+      }
+
+      function revertTextNode(node) {
+        const meta = translatedText.get(node)
+        if (!meta || !node.isConnected || node.nodeValue !== meta.written) return false
+        const pendingTimer = timers.get(node)
+        if (pendingTimer) {
+          clearTimeout(pendingTimer)
+          timers.delete(node)
+        }
+        node.nodeValue = meta.original
+        textApplied.delete(node)
+        translatedText.delete(node)
+        return true
+      }
+
+      function revertAttribute(element, name) {
+        const list = translatedAttributes.get(element)
+        const meta = list && list[name]
+        if (!meta || !element.isConnected || element.getAttribute(name) !== meta.written) return false
+        element.setAttribute(name, meta.original)
+        const applied = attrApplied.get(element)
+        if (applied) delete applied[name]
+        delete list[name]
+        return true
+      }
+
+      function revertTranslatedByExclusions() {
+        let count = 0
+        forEachWatchedDocument((doc) => {
+          const walker = doc.createTreeWalker(doc.documentElement, 4)
+          let node = walker.nextNode()
+          while (node) {
+            const meta = translatedText.get(node)
+            if (
+              meta &&
+              node.nodeValue === meta.written &&
+              (isExcludedCore(meta.core) || isExcludedElement(node.parentElement))
+            ) {
+              if (revertTextNode(node)) count += 1
+            }
+            node = walker.nextNode()
+          }
+          for (const element of doc.querySelectorAll('*')) {
+            const list = translatedAttributes.get(element)
+            if (!list) continue
+            for (const name of Object.keys(list)) {
+              const meta = list[name]
+              if (!meta || element.getAttribute(name) !== meta.written) continue
+              if (isExcludedCore(meta.core) || isExcludedElement(element)) {
+                if (revertAttribute(element, name)) count += 1
+              }
+            }
+          }
+        })
+        return count
+      }
+
+      function revertAllTranslated() {
+        let count = 0
+        forEachWatchedDocument((doc) => {
+          const walker = doc.createTreeWalker(doc.documentElement, 4)
+          let node = walker.nextNode()
+          while (node) {
+            const meta = translatedText.get(node)
+            if (meta) {
+              if (node.nodeValue === meta.written) {
+                if (revertTextNode(node)) count += 1
+              } else {
+                textApplied.delete(node)
+                translatedText.delete(node)
+              }
+            }
+            node = walker.nextNode()
+          }
+          for (const element of doc.querySelectorAll('*')) {
+            const list = translatedAttributes.get(element)
+            if (!list) continue
+            for (const name of Object.keys(list)) {
+              const meta = list[name]
+              if (!meta) continue
+              if (element.getAttribute(name) === meta.written) {
+                if (revertAttribute(element, name)) count += 1
+              } else {
+                const applied = attrApplied.get(element)
+                if (applied) delete applied[name]
+                delete list[name]
+              }
+            }
+          }
+        })
+        queue.clear()
+        pending.length = 0
+        if (deferTimer) {
+          clearTimeout(deferTimer)
+          deferTimer = null
+        }
+        retryDelay = 120
+        flushGeneration += 1
+        return count
+      }
+
+      function pruneQueuedTranslations() {
+        for (const [core, item] of [...queue]) {
+          if (isExcludedCore(core)) {
+            queue.delete(core)
+            continue
+          }
+          item.entries = item.entries.filter((entry) => {
+            if (entry.kind === 'text') {
+              return (
+                entry.node.isConnected &&
+                entry.node.nodeValue === entry.original &&
+                !isExcludedElement(entry.node.parentElement)
+              )
+            }
+            return (
+              entry.element.isConnected &&
+              entry.element.getAttribute(entry.name) === entry.original &&
+              !isExcludedElement(entry.element)
+            )
+          })
+          if (item.entries.length === 0) queue.delete(core)
+        }
+      }
+
+      function commitExclusions(texts, selectors) {
+        const previousTexts = state.excludedTexts.slice()
+        const previousSelectors = state.excludedSelectors.slice()
+        setExclusionsState(texts, selectors)
+        const removedTexts = previousTexts.some((text) => !state.excludedTextSet.has(text))
+        const removedSelectors = previousSelectors.some((selector) => !state.excludedSelectors.includes(selector))
+        pruneQueuedTranslations()
+        const reverted = revertTranslatedByExclusions()
+        if (state.enabled && (removedTexts || removedSelectors)) scanEverything()
+        return reverted
+      }
+
+      function adoptServerExclusions(data) {
+        if (!data || !Array.isArray(data.texts) || !Array.isArray(data.selectors)) return
+        const next = normalizeExclusionLists(data.texts, data.selectors)
+        if (
+          sameExclusionList(state.excludedTexts, next.texts) &&
+          sameExclusionList(state.excludedSelectors, next.selectors)
+        ) {
+          return
+        }
+        commitExclusions(next.texts, next.selectors)
+        if (ui && typeof ui.refreshExclusions === 'function') ui.refreshExclusions()
+      }
+
       function applySettings(next, reloadCache = false) {
         if (!next || typeof next !== 'object') return
         const oldTarget = state.settings.targetLanguage
@@ -429,6 +673,7 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
           providers: Array.isArray(next.providers) ? [...next.providers] : state.settings.providers,
         }
         state.enabled = state.settings.enabled !== false
+        if (oldEnabled && !state.enabled) revertAllTranslated()
         if (reloadCache || oldTarget !== state.settings.targetLanguage || oldPrompt !== String(state.settings.customPrompt || '').trim() || (!oldCacheEnabled && state.settings.cacheEnabled)) {
           loadPersistentCache()
         }
@@ -462,6 +707,7 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
       function isIgnored(element) {
         if (!element || element.nodeType !== 1) return true
         if (closestMatch(element, SKIP_SELECTOR) !== null) return true
+        if (isExcludedElement(element)) return true
         const chat = chatRowExcluded(element)
         if (chat !== null) return chat
         if (isStatusRow(element)) return false
@@ -473,6 +719,7 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
         if (!element || element.nodeType !== 1) return true
         if (!state.settings.translateAttributes) return true
         if (closestMatch(element, ATTRIBUTE_SKIP_SELECTOR) !== null) return true
+        if (isExcludedElement(element)) return true
         const chat = chatRowExcluded(element)
         if (chat !== null) return chat
         if (isStatusRow(element)) return false
@@ -485,12 +732,19 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
         if (textApplied.get(node) === value) return ''
         const core = wordsOf(value)
         if (!core || core.length > state.settings.maxChars || !shouldTranslate(core)) return ''
+        if (isExcludedCore(core)) return ''
         return core
       }
 
       function applyText(node, original, translated) {
         const next = restoreMarker(original, translated)
         textApplied.set(node, next)
+        translatedText.set(node, {
+          original,
+          core: wordsOf(original),
+          translated,
+          written: next,
+        })
         if (node.nodeValue !== next) node.nodeValue = next
       }
 
@@ -502,6 +756,17 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
           attrApplied.set(element, applied)
         }
         applied[name] = next
+        let translations = translatedAttributes.get(element)
+        if (!translations) {
+          translations = Object.create(null)
+          translatedAttributes.set(element, translations)
+        }
+        translations[name] = {
+          original,
+          core: wordsOf(original),
+          translated,
+          written: next,
+        }
         if (element.getAttribute(name) !== next) element.setAttribute(name, next)
       }
 
@@ -517,14 +782,17 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
 
       function runEntry(entry, translated) {
         if (!translated || translated === entry.core) return
+        if (state.disposed || !state.enabled || isExcludedCore(entry.core)) return
         if (entry.kind === 'text') {
           const node = entry.node
           if (!node.isConnected || node.nodeValue !== entry.original) return
+          if (isIgnored(node.parentElement)) return
           applyText(node, entry.original, translated)
           return
         }
         const element = entry.element
         if (!element.isConnected || element.getAttribute(entry.name) !== entry.original) return
+        if (isAttributeIgnored(element)) return
         applyAttribute(element, entry.name, entry.original, translated)
       }
 
@@ -549,6 +817,7 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
             // update, so the node is read again here rather than trusted to
             // still hold what it held before the debounce.
             if (!node.isConnected || !textValue(node)) return
+            if (isIgnored(node.parentElement)) return
             const current = wordsOf(node.nodeValue)
             if (cacheGet(current) !== undefined) {
               scheduleText(node)
@@ -570,6 +839,7 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
           if (applied && applied[name] === value) continue
           const core = wordsOf(value)
           if (!core || core.length > state.settings.maxChars || !shouldTranslate(core)) continue
+          if (isExcludedCore(core)) continue
           const cached = cacheGet(core)
           if (cached !== undefined) {
             applyAttribute(element, name, value, cached)
@@ -689,6 +959,7 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
         flushTimer = null
         if (flushing || !state.enabled || state.disposed || queue.size === 0) return
         flushing = true
+        const generation = flushGeneration
         const batch = []
         for (const [core, item] of queue) {
           batch.push({ core, entries: item.entries })
@@ -697,19 +968,23 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
         }
         try {
           const data = await call({ action: 'translate', texts: batch.map((item) => item.core) })
+          if (generation !== flushGeneration || state.disposed || !state.enabled) return
           const translations = data && data.translations ? data.translations : {}
           for (const item of batch) {
             const translated = translations[item.core]
             if (!translated) continue
+            if (isExcludedCore(item.core)) continue
             cacheSet(item.core, translated)
             for (const entry of item.entries) runEntry(entry, translated)
           }
           retryDelay = 120
         } catch (error) {
           console.warn('[dsh-all-over-chinese-to-vietnamese]', error)
+          if (generation !== flushGeneration || state.disposed || !state.enabled) return
           // Put the batch back so a transient network/provider error is retried
           // with exponential backoff instead of leaving Chinese text stuck.
           for (const item of batch) {
+            if (isExcludedCore(item.core)) continue
             let queued = queue.get(item.core)
             if (!queued) {
               queued = { entries: [] }
@@ -829,6 +1104,18 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
           '.dsh-c2v-btn:disabled{opacity:.5;cursor:wait}',
           '.dsh-c2v-status{font-size:11px;min-height:16px;opacity:.74}',
           '.dsh-c2v-status[data-error=true]{color:#dc2626;opacity:1}',
+          '.dsh-c2v-controls{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 2px}',
+          '.dsh-c2v-field textarea.dsh-c2v-exclusions{min-height:76px;font-size:11px}',
+          '.dsh-c2v-exclusion-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0 2px}',
+          '.dsh-c2v-selection-bubble{position:fixed;z-index:2147483005;padding:7px 11px;border:none;border-radius:8px;background:#2563eb;color:#fff;font:650 12px/1.2 ui-sans-serif,system-ui,sans-serif;box-shadow:0 5px 18px rgba(0,0,0,.28);cursor:pointer;white-space:nowrap}',
+          '.dsh-c2v-selection-bubble:hover{background:#1d4ed8}',
+          '.dsh-c2v-toast{position:fixed;left:50%;bottom:26px;z-index:2147483006;max-width:min(560px,calc(100vw - 32px));transform:translate(-50%,8px);padding:10px 15px;border-radius:10px;background:rgba(17,24,39,.95);color:#fff;font:500 12px/1.45 ui-sans-serif,system-ui,sans-serif;box-shadow:0 8px 30px rgba(0,0,0,.32);opacity:0;pointer-events:none;transition:opacity .16s,transform .16s}',
+          '.dsh-c2v-toast.show{opacity:1;transform:translate(-50%,0)}',
+          '.dsh-c2v-pick-highlight{position:fixed;z-index:2147483002;pointer-events:none;box-sizing:border-box;border:2px solid #2563eb;background:rgba(37,99,235,.14);border-radius:3px;box-shadow:0 0 0 1px rgba(255,255,255,.65) inset}',
+          '.dsh-c2v-pick-banner{position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:2147483006;max-width:min(640px,calc(100vw - 30px));padding:10px 15px;border-radius:10px;background:#111827;color:#fff;font:500 12px/1.45 ui-sans-serif,system-ui,sans-serif;box-shadow:0 8px 28px rgba(0,0,0,.35);pointer-events:none}',
+          '.dsh-c2v-pick-banner b{display:block;font-size:13px;margin-bottom:2px}',
+          '.dsh-c2v-pick-banner span{opacity:.8}',
+          '.dsh-c2v-picking,.dsh-c2v-picking *{cursor:crosshair !important}',
         ].join('\n')
         document.head.appendChild(style)
 
@@ -884,6 +1171,438 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
           input.value = ''
           updatePromptState()
           setStatus('Đã đặt lại prompt mặc định. Bấm “Lưu thay đổi” để áp dụng.')
+        }
+
+        let selectionBubble = null
+        let selectionBubbleTargets = []
+        let selectionCheckTimer = null
+        let pickerState = null
+        let toastNode = null
+        let toastTimer = null
+        let exclusionPersistChain = Promise.resolve()
+
+        function notify(text, duration = 4200) {
+          if (state.disposed) return
+          if (!toastNode) {
+            toastNode = document.createElement('div')
+            toastNode.className = 'dsh-c2v-toast'
+            toastNode.setAttribute('data-atz-ignore', '')
+            toastNode.setAttribute('role', 'status')
+            document.body.appendChild(toastNode)
+          }
+          toastNode.textContent = text
+          toastNode.classList.add('show')
+          if (toastTimer) clearTimeout(toastTimer)
+          toastTimer = setTimeout(() => {
+            toastTimer = null
+            if (toastNode) toastNode.classList.remove('show')
+          }, duration)
+        }
+
+        function updateExclusionSummary() {
+          const node = byId('exclusions-summary')
+          if (!node) return
+          const textCount = state.excludedTexts.length
+          const selectorCount = state.excludedSelectors.length
+          node.textContent = textCount || selectorCount
+            ? `Đang loại trừ ${textCount} đoạn văn bản và ${selectorCount} phần tử (selector).`
+            : 'Chưa có nội dung nào bị loại trừ.'
+        }
+
+        function fillExclusions() {
+          const texts = byId('excluded-texts')
+          if (texts) texts.value = state.excludedTexts.join('\n')
+          const selectors = byId('excluded-selectors')
+          if (selectors) selectors.value = state.excludedSelectors.join('\n')
+          updateExclusionSummary()
+        }
+
+        function sameStringArrays(left, right) {
+          return left.length === right.length && left.every((value, index) => value === right[index])
+        }
+
+        function persistExclusions() {
+          exclusionPersistChain = exclusionPersistChain.catch(() => {}).then(async () => {
+            const texts = state.excludedTexts.slice()
+            const selectors = state.excludedSelectors.slice()
+            const data = await call({ action: 'save-exclusions', texts, selectors })
+            if (state.disposed) return
+            if (data && Array.isArray(data.texts) && Array.isArray(data.selectors)) {
+              // Only reconcile when the lists were not changed again meanwhile.
+              if (sameStringArrays(texts, state.excludedTexts) && sameStringArrays(selectors, state.excludedSelectors)) {
+                const next = normalizeExclusionLists(data.texts, data.selectors)
+                setExclusionsState(next.texts, next.selectors)
+                fillExclusions()
+              }
+            }
+          }).catch((error) => {
+            if (state.disposed) return
+            const message = `Không lưu được loại trừ: ${error instanceof Error ? error.message : String(error)}`
+            notify(message, 6000)
+            if (overlay && overlay.style.display !== 'none') setStatus(message, true)
+          })
+          return exclusionPersistChain
+        }
+
+        function isTranslatedTextNode(node) {
+          const meta = translatedText.get(node)
+          return Boolean(meta && node.isConnected && node.nodeValue === meta.written)
+        }
+
+        function rangePicksNode(range, node) {
+          if (!range.intersectsNode(node)) return false
+          let start = 0
+          let end = node.nodeValue.length
+          if (range.startContainer === node) start = Math.max(start, range.startOffset)
+          if (range.endContainer === node) end = Math.min(end, range.endOffset)
+          if (start >= end) return false
+          return node.nodeValue.slice(start, end).trim().length > 0
+        }
+
+        function selectedTranslatedNodes() {
+          const selection = document.getSelection()
+          if (!selection || selection.isCollapsed || selection.rangeCount === 0) return []
+          const seen = new Set()
+          const nodes = []
+          for (let index = 0; index < selection.rangeCount; index += 1) {
+            const range = selection.getRangeAt(index)
+            const root = range.commonAncestorContainer
+            if (root.nodeType === 3) {
+              if (!seen.has(root) && isTranslatedTextNode(root) && rangePicksNode(range, root)) {
+                seen.add(root)
+                nodes.push(root)
+              }
+              continue
+            }
+            if (!root || root.nodeType !== 1) continue
+            const walker = document.createTreeWalker(root, 4)
+            let node = walker.nextNode()
+            while (node) {
+              if (!seen.has(node) && isTranslatedTextNode(node) && rangePicksNode(range, node)) {
+                seen.add(node)
+                nodes.push(node)
+              }
+              node = walker.nextNode()
+            }
+          }
+          return nodes
+        }
+
+        function hideSelectionBubble() {
+          if (selectionBubble) selectionBubble.style.display = 'none'
+          selectionBubbleTargets = []
+        }
+
+        function ensureSelectionBubble() {
+          if (selectionBubble) return selectionBubble
+          const element = document.createElement('button')
+          element.type = 'button'
+          element.className = 'dsh-c2v-selection-bubble'
+          element.textContent = '↩ Hoàn nguyên gốc'
+          element.title = 'Hoàn nguyên văn bản gốc của đoạn đang chọn và không dịch lại'
+          element.setAttribute('aria-label', 'Hoàn nguyên văn bản gốc cho đoạn đã chọn')
+          element.setAttribute('data-atz-ignore', '')
+          element.style.display = 'none'
+          element.addEventListener('mousedown', (event) => event.preventDefault())
+          element.addEventListener('click', (event) => {
+            event.preventDefault()
+            event.stopPropagation()
+            revertFromSelectionBubble()
+          })
+          document.body.appendChild(element)
+          selectionBubble = element
+          return element
+        }
+
+        function updateSelectionBubble() {
+          if (state.disposed || !state.enabled || pickerState) {
+            hideSelectionBubble()
+            return
+          }
+          if (overlay && overlay.style.display !== 'none') {
+            hideSelectionBubble()
+            return
+          }
+          const nodes = selectedTranslatedNodes()
+          if (!nodes.length) {
+            hideSelectionBubble()
+            return
+          }
+          const selection = document.getSelection()
+          let rect = null
+          try {
+            const range = selection.getRangeAt(selection.rangeCount - 1)
+            const rects = range.getClientRects()
+            rect = rects.length ? rects[rects.length - 1] : range.getBoundingClientRect()
+          } catch {
+            rect = null
+          }
+          if (!rect || (rect.width === 0 && rect.height === 0)) {
+            hideSelectionBubble()
+            return
+          }
+          selectionBubbleTargets = nodes
+          const bubble = ensureSelectionBubble()
+          bubble.style.display = 'block'
+          const width = bubble.offsetWidth || 140
+          const left = Math.max(8, Math.min(window.innerWidth - width - 8, rect.right - width))
+          let top = rect.top - 40
+          if (top < 8) top = Math.min(window.innerHeight - 40, rect.bottom + 8)
+          bubble.style.left = `${Math.round(left)}px`
+          bubble.style.top = `${Math.round(top)}px`
+        }
+
+        function scheduleSelectionCheck() {
+          if (selectionCheckTimer) return
+          selectionCheckTimer = setTimeout(() => {
+            selectionCheckTimer = null
+            updateSelectionBubble()
+          }, 100)
+        }
+
+        function onSelectionScroll() {
+          if (selectionBubble && selectionBubble.style.display !== 'none') hideSelectionBubble()
+        }
+
+        function revertSelectionNodes(nodes) {
+          const additions = []
+          for (const node of nodes) {
+            if (!isTranslatedTextNode(node)) continue
+            const meta = translatedText.get(node)
+            if (!meta) continue
+            const text = normalizeExclusionText(meta.core)
+            if (text) additions.push(text)
+          }
+          if (!additions.length) return 0
+          const unique = [...new Set(additions)]
+          const reverted = commitExclusions([...state.excludedTexts, ...unique], [...state.excludedSelectors])
+          persistExclusions()
+          fillExclusions()
+          return reverted
+        }
+
+        function revertFromSelectionBubble() {
+          const targets = selectionBubbleTargets.slice()
+          hideSelectionBubble()
+          const reverted = revertSelectionNodes(targets)
+          try {
+            window.getSelection()?.removeAllRanges()
+          } catch {
+            // Selection APIs can be unavailable in a detached frame.
+          }
+          if (!reverted) {
+            notify('Đoạn đã chọn không còn là bản dịch hiện tại.')
+            return
+          }
+          setStatus(`Đã hoàn nguyên ${reverted} đoạn về văn bản gốc và thêm vào loại trừ.`)
+          notify(`Đã hoàn nguyên ${reverted} đoạn về văn bản gốc và thêm vào loại trừ. Lần sau sẽ không dịch lại.`)
+        }
+
+        function revertFromPanelSelection() {
+          const nodes = selectedTranslatedNodes()
+          if (!nodes.length) {
+            setStatus('Hãy bôi đen một đoạn văn bản đã được dịch trong trang trước.', true)
+            return
+          }
+          const reverted = revertSelectionNodes(nodes)
+          try {
+            window.getSelection()?.removeAllRanges()
+          } catch {}
+          setStatus(
+            reverted
+              ? `Đã hoàn nguyên ${reverted} đoạn về văn bản gốc và thêm vào danh sách loại trừ.`
+              : 'Không còn đoạn dịch nào trong vùng chọn.',
+            !reverted,
+          )
+        }
+
+        function cssEscape(value) {
+          if (window.CSS && typeof window.CSS.escape === 'function') return window.CSS.escape(value)
+          return String(value).replace(/[^a-zA-Z0-9_-]/g, (ch) => `\\${ch}`)
+        }
+
+        function isUniqueSelector(doc, selector, element) {
+          try {
+            return doc.querySelector(selector) === element && doc.querySelectorAll(selector).length === 1
+          } catch {
+            return false
+          }
+        }
+
+        function buildSelector(element) {
+          const doc = element.ownerDocument || document
+          if (element.id) {
+            const idSelector = `#${cssEscape(element.id)}`
+            if (isUniqueSelector(doc, idSelector, element)) return idSelector
+          }
+          const parts = []
+          let node = element
+          while (node && node.nodeType === 1 && node !== doc.documentElement) {
+            if (node.id && isUniqueSelector(doc, `#${cssEscape(node.id)}`, node)) {
+              parts.unshift(`#${cssEscape(node.id)}`)
+              break
+            }
+            let part = node.localName || '*'
+            const parent = node.parentElement
+            if (parent) {
+              const siblings = Array.from(parent.children).filter((child) => child.localName === node.localName)
+              if (siblings.length > 1) part += `:nth-of-type(${siblings.indexOf(node) + 1})`
+            }
+            parts.unshift(part)
+            if (node === doc.body) break
+            node = parent
+          }
+          let selector = parts.join(' > ')
+          if (!selector) selector = element.localName || 'body'
+          if (isUniqueSelector(doc, selector, element)) return selector
+          const rooted = `:root > ${selector}`
+          if (isUniqueSelector(doc, rooted, element)) return rooted
+          return selector
+        }
+
+        function shortSelector(selector) {
+          return selector.length > 86 ? `${selector.slice(0, 84)}…` : selector
+        }
+
+        function describePickTarget(element) {
+          const id = element.id ? `#${element.id}` : ''
+          let sample = ''
+          try {
+            sample = (element.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 70)
+          } catch {
+            sample = ''
+          }
+          return sample ? `<${element.localName}${id}> “${sample}”` : `<${element.localName}${id}>`
+        }
+
+        function isOwnUiNode(target) {
+          if (!target || typeof target.closest !== 'function') return false
+          return target.closest('.dsh-c2v-fab,.dsh-c2v-overlay,.dsh-c2v-selection-bubble,.dsh-c2v-toast,.dsh-c2v-pick-banner,.dsh-c2v-pick-highlight') !== null
+        }
+
+        function pickerMove(event) {
+          if (!pickerState) return
+          const target = event.target instanceof Element ? event.target : null
+          if (!target || isOwnUiNode(target)) {
+            pickerState.hover = null
+            pickerState.highlight.style.display = 'none'
+            pickerState.label.textContent = 'Rê chuột lên phần tử cần giữ nguyên · Esc để huỷ'
+            return
+          }
+          if (target === pickerState.hover) return
+          pickerState.hover = target
+          const rect = target.getBoundingClientRect()
+          const highlight = pickerState.highlight
+          const visible = rect.width > 0 || rect.height > 0
+          highlight.style.display = visible ? 'block' : 'none'
+          highlight.style.left = `${rect.left}px`
+          highlight.style.top = `${rect.top}px`
+          highlight.style.width = `${Math.max(0, rect.width)}px`
+          highlight.style.height = `${Math.max(0, rect.height)}px`
+          pickerState.label.textContent = `${describePickTarget(target)} — bấm để hoàn nguyên & loại trừ · Esc huỷ`
+        }
+
+        function pickerClick(event) {
+          if (!pickerState) return
+          const target = event.target instanceof Element ? event.target : null
+          event.preventDefault()
+          event.stopImmediatePropagation()
+          if (isOwnUiNode(target)) {
+            if (target.closest('.dsh-c2v-fab')) stopPicker()
+            return
+          }
+          if (!target || !target.isConnected) return
+          finishPick(target)
+        }
+
+        function pickerKey(event) {
+          if (event.key !== 'Escape') return
+          event.preventDefault()
+          event.stopImmediatePropagation()
+          stopPicker()
+          notify('Đã huỷ chế độ chọn phần tử.')
+        }
+
+        function stopPicker() {
+          if (!pickerState) return
+          document.removeEventListener('mousemove', pickerMove, true)
+          document.removeEventListener('click', pickerClick, true)
+          window.removeEventListener('keydown', pickerKey, true)
+          document.documentElement.classList.remove('dsh-c2v-picking')
+          pickerState.highlight.remove()
+          pickerState.banner.remove()
+          pickerState = null
+        }
+
+        function startPicker() {
+          if (state.disposed || pickerState) return
+          hideSelectionBubble()
+          try {
+            window.getSelection()?.removeAllRanges()
+          } catch {}
+          const highlight = document.createElement('div')
+          highlight.className = 'dsh-c2v-pick-highlight'
+          highlight.setAttribute('data-atz-ignore', '')
+          highlight.style.display = 'none'
+          document.body.appendChild(highlight)
+          const banner = document.createElement('div')
+          banner.className = 'dsh-c2v-pick-banner'
+          banner.setAttribute('data-atz-ignore', '')
+          const title = document.createElement('b')
+          title.textContent = 'Chọn phần tử cần giữ nguyên'
+          const label = document.createElement('span')
+          label.textContent = 'Rê chuột lên phần tử cần giữ nguyên · Esc để huỷ'
+          banner.append(title, label)
+          document.body.appendChild(banner)
+          pickerState = { hover: null, highlight, banner, label }
+          document.documentElement.classList.add('dsh-c2v-picking')
+          document.addEventListener('mousemove', pickerMove, true)
+          document.addEventListener('click', pickerClick, true)
+          window.addEventListener('keydown', pickerKey, true)
+        }
+
+        function finishPick(target) {
+          const selector = buildSelector(target)
+          stopPicker()
+          // Element picking excludes the element itself (CSS selector), not its
+          // text everywhere else. Use the selection bubble for phrase-level rules.
+          const reverted = commitExclusions([...state.excludedTexts], [...state.excludedSelectors, selector])
+          persistExclusions()
+          fillExclusions()
+          if (overlay && overlay.style.display !== 'none') setStatus(`Đã hoàn nguyên ${reverted} đoạn và loại trừ phần tử ${shortSelector(selector)}.`)
+          notify(reverted
+            ? `Đã hoàn nguyên ${reverted} đoạn và loại trừ phần tử ${shortSelector(selector)}. Lần sau sẽ không dịch lại phần tử này.`
+            : `Đã loại trừ phần tử ${shortSelector(selector)} (bên trong chưa có bản dịch nào để hoàn nguyên). Lần sau sẽ không dịch lại.`, 5200)
+        }
+
+        function applyManualExclusions() {
+          const textLines = byId('excluded-texts').value.split(/\r?\n/)
+          const selectorLines = byId('excluded-selectors').value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+          for (const selector of selectorLines) {
+            if (!isValidSelector(selector)) {
+              setStatus(`Selector CSS không hợp lệ: ${selector.slice(0, 120)}`, true)
+              return
+            }
+          }
+          const reverted = commitExclusions(textLines, selectorLines)
+          persistExclusions()
+          fillExclusions()
+          setStatus(
+            `Đã áp dụng loại trừ: ${state.excludedTexts.length} đoạn văn bản, ${state.excludedSelectors.length} selector.${reverted ? ` Đã hoàn nguyên ${reverted} đoạn đang dịch.` : ''}`,
+          )
+        }
+
+        function clearAllExclusions() {
+          if (state.excludedTexts.length === 0 && state.excludedSelectors.length === 0) {
+            setStatus('Danh sách loại trừ đang trống.')
+            return
+          }
+          commitExclusions([], [])
+          persistExclusions()
+          fillExclusions()
+          setStatus(state.enabled
+            ? 'Đã xóa toàn bộ loại trừ. Các đoạn sẽ được dịch lại (nếu còn trong bộ nhớ đệm thì hiện ngay).'
+            : 'Đã xóa toàn bộ loại trừ. Bật dịch tự động để áp dụng.')
         }
 
         function fill() {
@@ -973,8 +1692,9 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
             input.checked = s.providers.includes(input.dataset.provider)
           }
           const editable = !lastConfig || lastConfig.editable !== false
-          for (const input of overlay.querySelectorAll('input,select,textarea,button[data-save],button[data-clear],button[data-fetch],button[data-reset-prompt]')) input.disabled = !editable
+          for (const input of overlay.querySelectorAll('input,select,textarea:not([data-exclusions]),button[data-save],button[data-clear],button[data-fetch],button[data-reset-prompt]')) input.disabled = !editable
           setStats()
+          updateExclusionSummary()
         }
 
         function readForm() {
@@ -1080,6 +1800,7 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
               call({ action: 'config' }).then((latest) => {
                 if (state.disposed) return
                 lastConfig = latest
+                adoptServerExclusions(latest.exclusions)
                 applySettings(latest.settings || latest)
                 if (overlay && overlay.style.display !== 'none') {
                   setStats()
@@ -1178,11 +1899,22 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
               '  <div class="dsh-c2v-head"><div><div class="dsh-c2v-eyebrow">DSH · Dịch tự động</div><h2>Mọi ngôn ngữ → Việt</h2><p>Tự nhận diện ngôn ngữ nguồn. Tùy chỉnh dịch vụ, phạm vi và bộ nhớ đệm.</p></div><button type="button" class="dsh-c2v-x" data-close aria-label="Đóng" title="Đóng">×</button></div>',
               '  <div class="dsh-c2v-body">',
               '    <section class="dsh-c2v-section"><h3>Hoạt động</h3>',
-              '      <label class="dsh-c2v-row"><input type="checkbox" id="dsh-c2v-enabled"><span><b>Bật dịch tự động</b><small>Áp dụng ngay; tải lại trang nếu muốn khôi phục văn bản gốc.</small></span></label>',
+              '      <label class="dsh-c2v-row"><input type="checkbox" id="dsh-c2v-enabled"><span><b>Bật dịch tự động</b><small>Áp dụng ngay. Tắt để hoàn nguyên văn bản gốc trên trang; bật lại để dịch lại (trừ nội dung đã loại trừ).</small></span></label>',
               '      <label class="dsh-c2v-row"><input type="checkbox" id="dsh-c2v-assistant"><span><b>Dịch câu trả lời của trợ lý</b><small>Không dịch tin nhắn bạn gửi, đầu vào hay kết quả công cụ.</small></span></label>',
               '      <label class="dsh-c2v-row"><input type="checkbox" id="dsh-c2v-attributes"><span><b>Dịch thuộc tính giao diện</b><small>placeholder, title, aria-label, alt, label.</small></span></label>',
               '      <label class="dsh-c2v-row"><input type="checkbox" id="dsh-c2v-iframes"><span><b>Dịch iframe cùng nguồn</b><small>Các bảng plugin nhúng trong trang.</small></span></label>',
               '      <label class="dsh-c2v-field">Ngôn ngữ đích<select id="dsh-c2v-target"><option value="vi">Tiếng Việt</option></select></label>',
+              '    </section>',
+              '    <section class="dsh-c2v-section"><h3>Kiểm soát nội dung gốc</h3>',
+              '      <p class="dsh-c2v-help">Bôi đen chữ đã dịch trên trang để hiện nút <strong>Hoàn nguyên gốc</strong>, hoặc chọn cả phần tử để hoàn nguyên và không dịch lại lần sau.</p>',
+              '      <div class="dsh-c2v-controls"><button type="button" class="dsh-c2v-btn" data-pick>Chọn phần tử trên trang</button><button type="button" class="dsh-c2v-btn" data-revert-selection>Hoàn nguyên đoạn đang chọn</button></div>',
+              '      <div class="dsh-c2v-stats" id="dsh-c2v-exclusions-summary"></div>',
+              '      <details class="dsh-c2v-details"><summary>Danh sách loại trừ</summary>',
+              '        <p class="dsh-c2v-help">Những đoạn văn bản gốc và phần tử dưới đây sẽ không được dịch. Có thể sửa danh sách rồi bấm Áp dụng.</p>',
+              '        <label class="dsh-c2v-field">Văn bản gốc không dịch (mỗi dòng một đoạn)<textarea id="dsh-c2v-excluded-texts" class="dsh-c2v-exclusions" data-exclusions spellcheck="false"></textarea></label>',
+              '        <label class="dsh-c2v-field">Selector phần tử không dịch (CSS, mỗi dòng một selector)<textarea id="dsh-c2v-excluded-selectors" class="dsh-c2v-exclusions" data-exclusions spellcheck="false" placeholder=".class-name&#10;#id"></textarea></label>',
+              '        <div class="dsh-c2v-exclusion-actions"><button type="button" class="dsh-c2v-btn dsh-c2v-mini" data-apply-exclusions>Áp dụng loại trừ</button><button type="button" class="dsh-c2v-btn dsh-c2v-mini" data-clear-exclusions>Xóa tất cả loại trừ</button></div>',
+              '      </details>',
               '    </section>',
               '    <section class="dsh-c2v-section"><h3>Dịch vụ dịch</h3><p class="dsh-c2v-help">Thử lần lượt theo thứ tự dưới đây. Tắt dịch vụ bạn không muốn dùng; mặc định giữ lại mô hình AI làm dự phòng.</p>',
               '      <div id="dsh-c2v-providers"></div>',
@@ -1252,6 +1984,13 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
             overlay.querySelector('[data-fetch="custom"]').addEventListener('click', fetchCustomModels)
             overlay.querySelector('[data-reset-prompt]').addEventListener('click', resetPrompt)
             overlay.querySelector('#dsh-c2v-custom-prompt').addEventListener('input', updatePromptState)
+            overlay.querySelector('[data-pick]').addEventListener('click', () => {
+              close()
+              startPicker()
+            })
+            overlay.querySelector('[data-revert-selection]').addEventListener('click', revertFromPanelSelection)
+            overlay.querySelector('[data-apply-exclusions]').addEventListener('click', applyManualExclusions)
+            overlay.querySelector('[data-clear-exclusions]').addEventListener('click', clearAllExclusions)
             overlay.addEventListener('mousedown', (event) => {
               if (event.target === overlay) close()
             })
@@ -1260,15 +1999,19 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
             }
             // Populate, then show a status only if the settings route is gone.
             fill()
+            fillExclusions()
             if (statusText) setStatus(statusText, statusError)
           }
           overlay.style.display = 'flex'
           button.setAttribute('aria-expanded', 'true')
           window.addEventListener('keydown', onKey, true)
           fill()
+          fillExclusions()
+          hideSelectionBubble()
           call({ action: 'config' }).then((data) => {
             if (state.disposed) return
             lastConfig = data
+            adoptServerExclusions(data.exclusions)
             applySettings(data.settings || data)
             if (overlay && overlay.style.display !== 'none') fill()
           }).catch(() => {})
@@ -1276,15 +2019,35 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
           if (first) first.focus()
         }
 
+        document.addEventListener('selectionchange', scheduleSelectionCheck)
+        document.addEventListener('scroll', onSelectionScroll, true)
+        window.addEventListener('resize', onSelectionScroll)
         button.addEventListener('click', open)
         ui = {
           refresh(data) {
             lastConfig = data
+            if (data && data.exclusions) adoptServerExclusions(data.exclusions)
             if (overlay && overlay.style.display !== 'none') fill()
+          },
+          refreshExclusions() {
+            fillExclusions()
           },
           destroy() {
             window.removeEventListener('keydown', onKey, true)
             onKey = null
+            document.removeEventListener('selectionchange', scheduleSelectionCheck)
+            document.removeEventListener('scroll', onSelectionScroll, true)
+            window.removeEventListener('resize', onSelectionScroll)
+            if (selectionCheckTimer) clearTimeout(selectionCheckTimer)
+            selectionCheckTimer = null
+            stopPicker()
+            hideSelectionBubble()
+            if (selectionBubble) selectionBubble.remove()
+            selectionBubble = null
+            if (toastTimer) clearTimeout(toastTimer)
+            toastTimer = null
+            if (toastNode) toastNode.remove()
+            toastNode = null
             button.remove()
             if (overlay) overlay.remove()
             overlay = null
@@ -1319,11 +2082,21 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
       call({ action: 'config' })
         .then((data) => {
           if (state.disposed) return
+          lastConfig = data
+          adoptServerExclusions(data.exclusions)
           applySettings(data.settings || data, true)
           if (ui && typeof ui.refresh === 'function') ui.refresh(data)
         })
         .catch(() => {
-          if (!state.disposed) applySettings({ ...SETTINGS_DEFAULTS, enabled: true }, true)
+          if (state.disposed) return
+          call({ action: 'exclusions' })
+            .then((data) => {
+              if (!state.disposed) adoptServerExclusions(data)
+            })
+            .catch(() => {})
+            .then(() => {
+              if (!state.disposed) applySettings({ ...SETTINGS_DEFAULTS, enabled: true }, true)
+            })
         })
 
       if (document.documentElement) {

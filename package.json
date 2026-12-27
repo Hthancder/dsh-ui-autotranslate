@@ -1,8 +1,8 @@
 {
   "name": "dsh-all-over-chinese-to-vietnamese",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "private": false,
-  "description": "Tự động dịch mọi ngôn ngữ không phải tiếng Việt trong toàn bộ giao diện DSH và nội dung trợ lý sang tiếng Việt. Hỗ trợ provider hiện tại của DSH, custom provider OpenAI-compatible, prompt dịch AI tùy chỉnh, bảng cài đặt, nhiều dịch vụ dự phòng và bộ nhớ đệm bền vững.",
+  "description": "Tự động dịch mọi ngôn ngữ không phải tiếng Việt trong toàn bộ giao diện DSH và nội dung trợ lý sang tiếng Việt. Hỗ trợ provider hiện tại của DSH, custom provider OpenAI-compatible, prompt dịch AI tùy chỉnh, kiểm soát nội dung gốc (hoàn nguyên, loại trừ để giữ nguyên văn bản kỹ thuật), nhiều dịch vụ dự phòng và bộ nhớ đệm bền vững.",
   "type": "module",
   "license": "MIT",
   "author": "Abdelrhman Bishr (Vietnamese edition)",

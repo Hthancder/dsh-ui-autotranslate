@@ -9,6 +9,7 @@ Plugin DSH tự động nhận diện và dịch **mọi ngôn ngữ không ph�
 - **Dùng provider/model hiện tại của DSH:** trong mục **Provider hiện tại của DSH**, chọn một provider mà DSH đang đăng ký (hoặc để trống dùng mặc định hiện tại), nhập/chọn ID model, bấm **Lấy model** để tải danh sách từ `llm.listModels()` và chỉnh `temperature`, `maxTokens`. Gọi đi qua `ctx.llm.stream`, không cần nhập lại khóa hay base URL.
 - **Custom provider OpenAI-compatible:** nhập Base URL (ví dụ `https://api.openai.com/v1` hoặc `http://localhost:11434/v1`), API key, ID model; bấm **Lấy model** để gọi `GET /models` (có thể nhập ID thủ công nếu endpoint không hỗ trợ), chỉnh `temperature`, `max_tokens`, timeout. Plugin gọi `POST /chat/completions` trực tiếp bằng `fetch`, với header `Authorization: Bearer …` khi có khóa. API key chỉ lưu trong kho bí mật DSH qua `ctx.credentials` theo khóa `all-over-chinese-to-vietnamese/custom-provider`, không bao giờ trả lại trình duyệt hay ghi vào `cordis.patch.yml`.
 - **Prompt dịch AI tùy chỉnh:** mục **Prompt dịch cho AI (LLM & custom provider)** cho phép đổi giọng văn, cách xưng hô, thuật ngữ và quy tắc dịch cho cả Provider hiện tại (DSH) lẫn Custom provider. Dùng được biến `{{targetLanguage}}` và `{{sourceLanguage}}`; để trống để dùng prompt mặc định. Plugin luôn tự nối quy tắc trả về mảng JSON để bản dịch theo lô luôn phân tích được. Nút **Dùng prompt mặc định** xóa prompt tùy chỉnh. Mỗi prompt tùy chỉnh có namespace bộ nhớ đệm riêng, nên đổi prompt sẽ không dùng lại bản dịch cũ.
+- **Kiểm soát nội dung gốc (v2.4.0):** bôi đen chữ đã dịch để hiện nút **↩ Hoàn nguyên gốc**, hoặc dùng **Chọn phần tử trên trang** để hoàn nguyên cả khối văn bản và thuộc tính rồi thêm vào danh sách loại trừ. Có thể sửa danh sách văn bản / selector CSS bằng tay. Tắt dịch tự động cũng hoàn nguyên ngay văn bản gốc trên trang, không cần tải lại. Xem mục **Kiểm soát nội dung gốc** bên dưới.
 - **Bộ nhớ đệm hai tầng:** bộ nhớ đệm LRU trong trình duyệt (`localStorage`) và bộ nhớ đệm bền vững trên máy chủ tại `~/.dsh/all-over-chinese-to-vietnamese-cache.json`. Có TTL, giới hạn số cụm và nút xóa cả hai. Chỉ lưu cụm chữ cái, không lưu ngữ cảnh hay đầu vào của người dùng.
 - **Dịch phần thay đổi:** câu được chia theo dấu câu/xuống dòng; mỗi mảnh được dịch và ghi nhớ riêng nên khi giao diện chỉ đổi một phần, chỉ phần chưa có trong bộ nhớ mới được gửi đi. Bản dịch cũ được dùng lại khi React render lại hoặc sau khi tải lại trang.
 - **Thuật ngữ tùy chỉnh:** mỗi dòng `nguồn = bản dịch` trong bảng cài đặt. Mặc định có sẵn ~60 nhãn giao diện tiếng Việt (ví dụ `插件设置` → `Cài đặt plugin`, `工作区` → `Không gian làm việc`).
@@ -30,13 +31,25 @@ Plugin DSH tự động nhận diện và dịch **mọi ngôn ngữ không ph�
 - Chế độ xem Trajectory/Context đang hiển thị dữ liệu gốc; `script`, `style`, `code`, `pre`, `svg`, `canvas`, `math`, `video`, `audio`, ô nhập liệu, `contenteditable`, `translate="no"` và `data-atz-ignore`.
 - Chuỗi JSON/markup, giá trị biểu mẫu và chuỗi quá dài.
 
+## Kiểm soát nội dung gốc (không dịch nhầm)
+
+- **Bôi đen để hoàn nguyên:** bôi đen một phần chữ trong đoạn đã dịch trên trang → nút **↩ Hoàn nguyên gốc** nổi lên trên vùng chọn. Bấm vào: đoạn đó về nguyên bản, cả đoạn gốc của ô văn bản được thêm vào danh sách loại trừ để lần sau không dịch lại. Chỉ cần bôi đen một phần chữ trong đoạn là hoàn nguyên cả đoạn.
+- **Chọn phần tử để hoàn nguyên:** mở bảng **VI** → mục **Kiểm soát nội dung gốc** → **Chọn phần tử trên trang**. Di chuột để thấy khung viền và mô tả phần tử; bấm để hoàn nguyên mọi văn bản và thuộc tính (`title`, `placeholder`, `aria-label`, `alt`, `label`) mà plugin đã dịch bên trong, đồng thời thêm CSS selector của phần tử vào danh sách loại trừ. Cách này chỉ loại trừ phần tử (và các đoạn mới xuất hiện bên trong nó), không loại trừ câu chữ ở nơi khác. Muốn chặn theo câu chữ, hãy bôi đen; có thể kết hợp cả hai. Bấm **Esc** để huỷ chế độ chọn. Selector được tạo theo `#id` hoặc đường dẫn `tag:nth-of-type(...)` duy nhất tại thời điểm chọn; nếu DOM sau này đổi cấu trúc, hãy chọn lại hoặc thêm văn bản gốc vào danh sách.
+- **Hoàn nguyên đoạn đang chọn:** bôi đen chữ rồi mở bảng **VI** và bấm **Hoàn nguyên đoạn đang chọn** trong mục **Kiểm soát nội dung gốc**. Nếu chưa bôi đen, bảng sẽ nhắc chọn văn bản trước.
+- **Danh sách loại trừ:** mở **Danh sách loại trừ** trong cùng mục:
+  - **Văn bản gốc không dịch** — mỗi dòng một đoạn; so khớp theo văn bản gốc sau khi gom khoảng trắng.
+  - **Selector phần tử không dịch** — mỗi dòng một CSS selector (ví dụ `.technical-term`, `[data-section="raw-json"]`, `#log-output`). Selector sai cú pháp sẽ báo lỗi và không áp dụng. Có thể tự thêm selector rất rộng hoặc hẹp tuỳ ý.
+  - Bấm **Áp dụng loại trừ** sau khi sửa; **Xóa tất cả loại trừ** để cho phép dịch lại. Loại trừ theo selector cũng chặn các đoạn mới xuất hiện bên trong phần tử đó. Bỏ loại trừ → các đoạn được dịch lại nếu đang bật dịch.
+- **Tắt để hoàn nguyên ngay:** bỏ chọn **Bật dịch tự động** rồi bấm **Lưu thay đổi** → mọi bản dịch hiện có trên trang (kể cả thuộc tính) trở về nguyên bản ngay, không cần tải lại. Bật lại → dịch lại, vẫn bỏ qua nội dung đã loại trừ.
+- **Lưu trữ:** danh sách loại trừ nằm ở `~/.dsh/all-over-chinese-to-vietnamese-exclusions.json`, dùng chung giữa các tab/trình duyệt kết nối cùng Host và sống qua tải lại trang. Host cũng bỏ qua những văn bản gốc đã loại trừ khi nhận yêu cầu dịch. API điều khiển nội bộ: `exclusions`, `save-exclusions` (POST cùng API `/api/all-over-chinese-to-vietnamese`).
+
 ## Cấu hình
 
 Mở nút **VI** để cấu hình trực quan. Các khóa tương ứng trong `cordis.patch.yml`:
 
 | Khóa | Mặc định | Ý nghĩa |
 |---|---|---|
-| `enabled` | `true` | Bật dịch tự động |
+| `enabled` | `true` | Bật dịch tự động; tắt để hoàn nguyên ngay văn bản gốc trên trang |
 | `targetLanguage` | `vi` | Ngôn ngữ đích |
 | `sourceLanguage` | `auto` | Tự nhận diện ngôn ngữ nguồn (có thể đặt mã như `zh`, `en`) |
 | `providers` | `bing,google,llm,mymemory` | Thứ tự ưu tiên dịch vụ |
