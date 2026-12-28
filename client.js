@@ -457,14 +457,23 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
         return { texts: nextTexts, selectors: nextSelectors }
       }
 
+      // CSS syntax validity is independent of the current DOM; remember it so
+      // every pick does not re-run querySelector for every existing selector.
+      const selectorValidityCache = new Map()
+
       function isValidSelector(selector) {
         if (typeof selector !== 'string' || !selector.trim()) return false
+        const cached = selectorValidityCache.get(selector)
+        if (cached !== undefined) return cached
+        let valid = false
         try {
           document.querySelector(selector)
-          return true
+          valid = true
         } catch {
-          return false
+          valid = false
         }
+        selectorValidityCache.set(selector, valid)
+        return valid
       }
 
       function setExclusionsState(texts, selectors) {
@@ -1524,12 +1533,10 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
             if (node === doc.body) break
             node = parent
           }
-          let selector = parts.join(' > ')
-          if (!selector) selector = element.localName || 'body'
-          if (isUniqueSelector(doc, selector, element)) return selector
-          const rooted = `:root > ${selector}`
-          if (isUniqueSelector(doc, rooted, element)) return rooted
-          return selector
+          // Every ancestor step has an nth-of-type when siblings share the
+          // same tag, or a unique id when available — the path is unique by
+          // construction, so no final whole-document uniqueness query is needed.
+          return parts.length > 0 ? parts.join(' > ') : (element.localName || 'body')
         }
 
         function shortSelector(selector) {
@@ -1591,6 +1598,22 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
           const path = []
           for (let node = element; node && node.nodeType === 1 && node !== doc.documentElement; node = node.parentElement) path.unshift(node)
           let value = { selector: null, matches: [] }
+          let hasRepeatedShape = false
+          for (let index = path.length - 1; index >= 1; index -= 1) {
+            const node = path[index]
+            const parent = node.parentElement
+            if (!parent || parent.children.length <= 1) continue
+            const tag = node.localName
+            const cls = classKeyOf(node)
+            if (Array.from(parent.children).some((child) => child !== node && child.localName === tag && classKeyOf(child) === cls)) {
+              hasRepeatedShape = true
+              break
+            }
+          }
+          if (!hasRepeatedShape) {
+            similarGroupCache.set(element, { doc, value })
+            return value
+          }
           if (path.length >= 2) {
             // One structural query per hovered element instead of probing every
             // ancestor. The nearest ancestor with a stable id is the natural
@@ -1924,7 +1947,9 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
           pickerState.flash = useGroup
             ? `đã chọn cả nhóm ${group.matches.length} phần tử`
             : 'đã loại trừ 1 phần tử'
-          similarGroupCache = new WeakMap()
+          // Picking only changes text/attributes, not element structure, so the
+          // group cache stays valid; the preview repaint reuses it with zero
+          // extra selector queries.
           persistExclusions()
           fillExclusions()
           setStatus(

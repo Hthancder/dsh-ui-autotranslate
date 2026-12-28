@@ -205,3 +205,15 @@ test('group lookup is one structural query per new element and cached after that
   assert.equal(second.matches.length, 3)
   assert.equal(queries, 0, 'other members of the same repeated group hit the WeakMap cache')
 })
+
+test('an element with no repeated ancestor shape skips the group query entirely', () => {
+  const { api, add, doc } = mount()
+  const toolbar = add(doc.body, 'div', { cls: 'toolbar' })
+  const button = add(toolbar, 'button', { cls: 'unique-action' })
+  let queries = 0
+  const original = doc.querySelectorAll.bind(doc)
+  doc.querySelectorAll = (selector) => { queries += 1; return original(selector) }
+  const group = api.similarGroupFor(button)
+  assert.equal(group.matches.length, 0)
+  assert.equal(queries, 0)
+})
