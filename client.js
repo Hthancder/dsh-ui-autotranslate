@@ -568,6 +568,47 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
         return count
       }
 
+      // Fast path for a picker selection: a newly added selector already
+      // identifies every affected root, so only revert translations inside
+      // those subtrees instead of walking every text node and element in the
+      // whole app. The full scan stays for text exclusions and removals.
+      function revertTranslatedBySelectors(selectors) {
+        let count = 0
+        const seenRoots = new Set()
+        forEachWatchedDocument((doc) => {
+          for (const selector of selectors) {
+            let roots
+            try {
+              roots = doc.querySelectorAll(selector)
+            } catch {
+              continue
+            }
+            for (const root of roots) {
+              if (seenRoots.has(root)) continue
+              seenRoots.add(root)
+              const walker = doc.createTreeWalker(root, 4)
+              let node = walker.nextNode()
+              while (node) {
+                const meta = translatedText.get(node)
+                if (meta && node.nodeValue === meta.written && revertTextNode(node)) count += 1
+                node = walker.nextNode()
+              }
+              const elements = [root, ...root.querySelectorAll('*')]
+              for (const element of elements) {
+                const list = translatedAttributes.get(element)
+                if (!list) continue
+                for (const name of Object.keys(list)) {
+                  const meta = list[name]
+                  if (!meta || element.getAttribute(name) !== meta.written) continue
+                  if (revertAttribute(element, name)) count += 1
+                }
+              }
+            }
+          }
+        })
+        return count
+      }
+
       function revertAllTranslated() {
         let count = 0
         forEachWatchedDocument((doc) => {
@@ -613,6 +654,7 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
       }
 
       function pruneQueuedTranslations() {
+        if (queue.size === 0) return
         for (const [core, item] of [...queue]) {
           if (isExcludedCore(core)) {
             queue.delete(core)
@@ -640,10 +682,20 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
         const previousTexts = state.excludedTexts.slice()
         const previousSelectors = state.excludedSelectors.slice()
         setExclusionsState(texts, selectors)
+        const previousTextSet = new Set(previousTexts)
+        const previousSelectorSet = new Set(previousSelectors)
+        const nextSelectorSet = new Set(state.excludedSelectors)
         const removedTexts = previousTexts.some((text) => !state.excludedTextSet.has(text))
-        const removedSelectors = previousSelectors.some((selector) => !state.excludedSelectors.includes(selector))
+        const removedSelectors = previousSelectors.some((selector) => !nextSelectorSet.has(selector))
+        const addedSelectors = state.excludedSelectors.filter((selector) => !previousSelectorSet.has(selector))
+        const addedTexts = state.excludedTexts.some((text) => !previousTextSet.has(text))
         pruneQueuedTranslations()
-        const reverted = revertTranslatedByExclusions()
+        // Removing an exclusion only needs the rescan below; it never needs a
+        // whole-document revert pass. New selectors take the subtree fast path,
+        // while a new text exclusion still uses the full core-matching scan.
+        const reverted = addedTexts
+          ? revertTranslatedByExclusions()
+          : (addedSelectors.length > 0 ? revertTranslatedBySelectors(addedSelectors) : 0)
         if (state.enabled && (removedTexts || removedSelectors)) scanEverything()
         return reverted
       }
@@ -1430,23 +1482,36 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
 
         function isUniqueSelector(doc, selector, element) {
           try {
-            return doc.querySelector(selector) === element && doc.querySelectorAll(selector).length === 1
+            const matches = doc.querySelectorAll(selector)
+            return matches.length === 1 && matches[0] === element
           } catch {
             return false
           }
         }
 
+        function uniqueIdSelector(doc, element) {
+          const id = element.id
+          if (!id) return null
+          try {
+            if (typeof doc.getElementById === 'function') {
+              return doc.getElementById(id) === element ? `#${cssEscape(id)}` : null
+            }
+            return isUniqueSelector(doc, `#${cssEscape(id)}`, element) ? `#${cssEscape(id)}` : null
+          } catch {
+            return null
+          }
+        }
+
         function buildSelector(element) {
           const doc = element.ownerDocument || document
-          if (element.id) {
-            const idSelector = `#${cssEscape(element.id)}`
-            if (isUniqueSelector(doc, idSelector, element)) return idSelector
-          }
+          const ownId = uniqueIdSelector(doc, element)
+          if (ownId) return ownId
           const parts = []
           let node = element
           while (node && node.nodeType === 1 && node !== doc.documentElement) {
-            if (node.id && isUniqueSelector(doc, `#${cssEscape(node.id)}`, node)) {
-              parts.unshift(`#${cssEscape(node.id)}`)
+            const nodeId = uniqueIdSelector(doc, node)
+            if (nodeId) {
+              parts.unshift(nodeId)
               break
             }
             let part = node.localName || '*'
@@ -1526,38 +1591,70 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
           const path = []
           for (let node = element; node && node.nodeType === 1 && node !== doc.documentElement; node = node.parentElement) path.unshift(node)
           let value = { selector: null, matches: [] }
-          for (let anchorIndex = path.length - 2; anchorIndex >= 0; anchorIndex -= 1) {
+          if (path.length >= 2) {
+            // One structural query per hovered element instead of probing every
+            // ancestor. The nearest ancestor with a stable id is the natural
+            // scope boundary: #list groups its repeated rows, while repeated
+            // cards without ids use body. Cards with unrelated ids stay apart.
+            let anchorIndex = path.indexOf(doc.body)
+            if (anchorIndex < 0) anchorIndex = 0
+            for (let index = path.length - 2; index >= 0; index -= 1) {
+              if (path[index].id) {
+                anchorIndex = index
+                break
+              }
+            }
             const anchor = path[anchorIndex]
             let prefix
             try {
-              prefix = buildSelector(anchor)
+              prefix = anchor === doc.body ? 'body' : buildSelector(anchor)
             } catch {
-              continue
+              prefix = 'body'
+              anchorIndex = path.indexOf(doc.body)
+              if (anchorIndex < 0) anchorIndex = 0
             }
             const descendantParts = path.slice(anchorIndex + 1).map(groupPartFor)
             let selector = [prefix, ...descendantParts].join(' > ')
-            if (selector.length > 900) continue
+            if (selector.length > 900) {
+              similarGroupCache.set(element, { doc, value })
+              return value
+            }
             let matches
             try {
               matches = Array.from(doc.querySelectorAll(selector))
             } catch {
-              continue
+              matches = []
             }
-            if (matches.length <= 1 || !matches.includes(element)) continue
-            // Never pull a differently styled element into the "same" group,
-            // even when the ancestor path alone would also match it. Such a
-            // state class (active, selected, …) is excluded with :not(...).
-            if (matches.some((match) => !sameElementSignature(match, element))) {
-              const refined = refineSameSignature(selector, matches, element, doc)
-              if (refined === null) continue
-              selector = refined.selector
-              matches = refined.matches
+            if (matches.length > 1 && matches.includes(element)) {
+              // Never pull a differently styled element into the "same" group,
+              // even when the ancestor path alone would also match it. Such a
+              // state class (active, selected, …) is excluded with :not(...).
+              if (matches.some((match) => !sameElementSignature(match, element))) {
+                const refined = refineSameSignature(selector, matches, element, doc)
+                if (refined !== null) {
+                  selector = refined.selector
+                  matches = refined.matches
+                } else {
+                  matches = []
+                }
+              }
+            } else {
+              matches = []
             }
-            // Keep the widest same-signature group: repeated cards, rows or
-            // replies in different wrappers still belong to one group.
-            if (matches.length > value.matches.length) value = { selector, matches }
+            if (matches.length > 1) {
+              // Keep the widest same-signature group: repeated cards, rows or
+              // replies in different wrappers still belong to one group.
+              value = { selector, matches }
+            }
           }
           similarGroupCache.set(element, { doc, value })
+          if (value.matches.length > 1) {
+            // Every member shares the same answer; hovering the next copy of
+            // the group becomes a WeakMap hit instead of another DOM query.
+            for (const match of value.matches) {
+              if (match !== element) similarGroupCache.set(match, { doc, value })
+            }
+          }
           return value
         }
 
@@ -1600,7 +1697,7 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
         function showSimilarHighlights(picker, group) {
           hideSimilarHighlights(picker)
           if (!similarGroupEnabled() || !picker.hover || group.matches.length <= 1) return
-          const limit = Math.min(group.matches.length, 200)
+          const limit = Math.min(group.matches.length, 60)
           for (let index = 0; index < limit; index += 1) {
             const element = group.matches[index]
             if (element === picker.hover) continue
@@ -1676,6 +1773,22 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
           updatePickerBanner(picker)
         }
 
+        function schedulePickerPreview(picker) {
+          if (!picker || picker.frame) return
+          const request = window.requestAnimationFrame
+          if (typeof request === 'function') {
+            picker.frame = request(() => {
+              picker.frame = 0
+              if (pickerState === picker) refreshPickerPreview(picker)
+            })
+          } else {
+            picker.frame = setTimeout(() => {
+              picker.frame = 0
+              if (pickerState === picker) refreshPickerPreview(picker)
+            }, 16)
+          }
+        }
+
         function pickerMove(event) {
           if (!pickerState) return
           const target = event.target instanceof Element ? event.target : null
@@ -1686,14 +1799,14 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
           if (!target || isOwnUiNode(target)) {
             if (pickerState.hover !== null || pickerState.similarHighlights.length > 0) {
               pickerState.hover = null
-              refreshPickerPreview(pickerState)
+              schedulePickerPreview(pickerState)
             }
             return
           }
           if (target === pickerState.hover) return
           pickerState.hover = target
           pickerState.flash = ''
-          refreshPickerPreview(pickerState)
+          schedulePickerPreview(pickerState)
         }
 
         function pickerClick(event) {
@@ -1710,6 +1823,7 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
           }
           if (!target || !target.isConnected) return
           pickerState.altHeld = Boolean(event.altKey)
+          pickerState.hover = target
           pickTarget(target)
         }
 
@@ -1737,14 +1851,14 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
           }
           if (event.key === 'Alt') {
             pickerState.altHeld = true
-            refreshPickerPreview(pickerState)
+            schedulePickerPreview(pickerState)
           }
         }
 
         function pickerKeyUp(event) {
           if (!pickerState || event.key !== 'Alt') return
           pickerState.altHeld = false
-          refreshPickerPreview(pickerState)
+          schedulePickerPreview(pickerState)
         }
 
         function stopPicker() {
@@ -1870,7 +1984,7 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
           pickerState = {
             hover: null, highlight, banner, label, groupButton, undoButton, doneButton,
             similarHighlights: [], history: [], pickedCount: 0, reverted: 0,
-            groupMode: true, altHeld: false, flash: '',
+            groupMode: true, altHeld: false, flash: '', frame: 0,
           }
           groupButton.addEventListener('click', (event) => {
             event.preventDefault()

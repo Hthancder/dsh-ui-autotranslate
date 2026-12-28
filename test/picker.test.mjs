@@ -110,6 +110,7 @@ class FakeDocument {
     return candidates
   }
   querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null }
+  getElementById(id) { return this.all().find(el => el.id === id) ?? null }
 }
 
 function mount() {
@@ -187,4 +188,20 @@ test('identical siblings with a differing state class are not grouped', () => {
   assert.equal(group.matches.length, 2)
   assert.ok(!group.matches.includes(active))
   assert.equal(group.selector, '#list > button.copy:not(.active)')
+})
+
+test('group lookup is one structural query per new element and cached after that', () => {
+  const { api, add, doc } = mount()
+  const list = add(doc.body, 'div', { id: 'list' })
+  const buttons = [0, 1, 2].map(() => add(list, 'button', { cls: 'copy' }))
+  let queries = 0
+  const original = doc.querySelectorAll.bind(doc)
+  doc.querySelectorAll = (selector) => { queries += 1; return original(selector) }
+  const first = api.similarGroupFor(buttons[0])
+  assert.equal(first.matches.length, 3)
+  assert.equal(queries, 1, 'nearest-id anchor + one class-aware query, no ancestor probing')
+  queries = 0
+  const second = api.similarGroupFor(buttons[1])
+  assert.equal(second.matches.length, 3)
+  assert.equal(queries, 0, 'other members of the same repeated group hit the WeakMap cache')
 })
