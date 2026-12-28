@@ -1112,9 +1112,16 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
           '.dsh-c2v-toast{position:fixed;left:50%;bottom:26px;z-index:2147483006;max-width:min(560px,calc(100vw - 32px));transform:translate(-50%,8px);padding:10px 15px;border-radius:10px;background:rgba(17,24,39,.95);color:#fff;font:500 12px/1.45 ui-sans-serif,system-ui,sans-serif;box-shadow:0 8px 30px rgba(0,0,0,.32);opacity:0;pointer-events:none;transition:opacity .16s,transform .16s}',
           '.dsh-c2v-toast.show{opacity:1;transform:translate(-50%,0)}',
           '.dsh-c2v-pick-highlight{position:fixed;z-index:2147483002;pointer-events:none;box-sizing:border-box;border:2px solid #2563eb;background:rgba(37,99,235,.14);border-radius:3px;box-shadow:0 0 0 1px rgba(255,255,255,.65) inset}',
-          '.dsh-c2v-pick-banner{position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:2147483006;max-width:min(640px,calc(100vw - 30px));padding:10px 15px;border-radius:10px;background:#111827;color:#fff;font:500 12px/1.45 ui-sans-serif,system-ui,sans-serif;box-shadow:0 8px 28px rgba(0,0,0,.35);pointer-events:none}',
+          '.dsh-c2v-pick-similar{position:fixed;z-index:2147483001;pointer-events:none;box-sizing:border-box;border:1.5px dashed #60a5fa;background:rgba(96,165,250,.09);border-radius:3px}',
+          '.dsh-c2v-pick-banner{position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:2147483006;max-width:min(680px,calc(100vw - 30px));padding:10px 15px;border-radius:10px;background:#111827;color:#fff;font:500 12px/1.45 ui-sans-serif,system-ui,sans-serif;box-shadow:0 8px 28px rgba(0,0,0,.35);pointer-events:auto}',
           '.dsh-c2v-pick-banner b{display:block;font-size:13px;margin-bottom:2px}',
-          '.dsh-c2v-pick-banner span{opacity:.8}',
+          '.dsh-c2v-pick-banner .dsh-c2v-pick-label{opacity:.85;display:block}',
+          '.dsh-c2v-pick-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:8px}',
+          '.dsh-c2v-pick-btn{appearance:none;border:1px solid rgba(255,255,255,.28);background:rgba(255,255,255,.08);color:#fff;border-radius:6px;padding:3px 9px;font:600 11px/1.4 ui-sans-serif,system-ui,sans-serif;cursor:pointer}',
+          '.dsh-c2v-pick-btn:hover:not(:disabled){background:rgba(255,255,255,.16)}',
+          '.dsh-c2v-pick-btn:disabled{opacity:.45;cursor:default}',
+          '.dsh-c2v-pick-btn.is-active{background:#2563eb;border-color:#2563eb}',
+          '.dsh-c2v-pick-hint{margin-left:auto;opacity:.65;font-size:11px}',
           '.dsh-c2v-picking,.dsh-c2v-picking *{cursor:crosshair !important}',
         ].join('\n')
         document.head.appendChild(style)
@@ -1464,6 +1471,96 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
           return selector.length > 86 ? `${selector.slice(0, 84)}…` : selector
         }
 
+        function classNamesOf(element) {
+          return String(element.getAttribute('class') || '').split(/\s+/).filter(Boolean)
+        }
+
+        function classKeyOf(element) {
+          return classNamesOf(element).sort().join(' ')
+        }
+
+        function sameElementSignature(left, right) {
+          return left.localName === right.localName && classKeyOf(left) === classKeyOf(right)
+        }
+
+        function groupPartFor(element) {
+          const id = element.id ? `#${cssEscape(element.id)}` : ''
+          const classes = classNamesOf(element).slice(0, 4).map((name) => `.${cssEscape(name)}`).join('')
+          return `${element.localName || '*'}${id}${classes}`
+        }
+
+        function refineSameSignature(selector, matches, element, doc) {
+          const targetClasses = new Set(classNamesOf(element))
+          const extra = new Set()
+          for (const match of matches) {
+            if (sameElementSignature(match, element)) continue
+            for (const name of classNamesOf(match)) if (!targetClasses.has(name)) extra.add(name)
+          }
+          if (extra.size === 0) return null
+          const parts = selector.split(' > ')
+          const denied = [...extra].slice(0, 6).map((name) => `:not(.${cssEscape(name)})`).join('')
+          parts[parts.length - 1] += denied
+          const refined = parts.join(' > ')
+          if (refined.length > 900) return null
+          let next
+          try {
+            next = Array.from(doc.querySelectorAll(refined))
+          } catch {
+            return null
+          }
+          if (next.length <= 1 || !next.includes(element) || next.some((match) => !sameElementSignature(match, element))) return null
+          return { selector: refined, matches: next }
+        }
+
+        // A class-aware selector that matches every repeated copy of the same
+        // shape. Start with the nearest repeated ancestor: it is the narrowest
+        // set that still groups duplicates. Example: repeated rows in one list
+        // stay inside that list; repeated cards across sibling parents climb
+        // until the shared ancestor, but never fall back to a bare tag.
+        let similarGroupCache = new WeakMap()
+
+        function similarGroupFor(element) {
+          const doc = element.ownerDocument || document
+          const cached = similarGroupCache.get(element)
+          if (cached && cached.doc === doc) return cached.value
+          const path = []
+          for (let node = element; node && node.nodeType === 1 && node !== doc.documentElement; node = node.parentElement) path.unshift(node)
+          let value = { selector: null, matches: [] }
+          for (let anchorIndex = path.length - 2; anchorIndex >= 0; anchorIndex -= 1) {
+            const anchor = path[anchorIndex]
+            let prefix
+            try {
+              prefix = buildSelector(anchor)
+            } catch {
+              continue
+            }
+            const descendantParts = path.slice(anchorIndex + 1).map(groupPartFor)
+            let selector = [prefix, ...descendantParts].join(' > ')
+            if (selector.length > 900) continue
+            let matches
+            try {
+              matches = Array.from(doc.querySelectorAll(selector))
+            } catch {
+              continue
+            }
+            if (matches.length <= 1 || !matches.includes(element)) continue
+            // Never pull a differently styled element into the "same" group,
+            // even when the ancestor path alone would also match it. Such a
+            // state class (active, selected, …) is excluded with :not(...).
+            if (matches.some((match) => !sameElementSignature(match, element))) {
+              const refined = refineSameSignature(selector, matches, element, doc)
+              if (refined === null) continue
+              selector = refined.selector
+              matches = refined.matches
+            }
+            // Keep the widest same-signature group: repeated cards, rows or
+            // replies in different wrappers still belong to one group.
+            if (matches.length > value.matches.length) value = { selector, matches }
+          }
+          similarGroupCache.set(element, { doc, value })
+          return value
+        }
+
         function describePickTarget(element) {
           const id = element.id ? `#${element.id}` : ''
           let sample = ''
@@ -1477,61 +1574,254 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
 
         function isOwnUiNode(target) {
           if (!target || typeof target.closest !== 'function') return false
-          return target.closest('.dsh-c2v-fab,.dsh-c2v-overlay,.dsh-c2v-selection-bubble,.dsh-c2v-toast,.dsh-c2v-pick-banner,.dsh-c2v-pick-highlight') !== null
+          return target.closest('.dsh-c2v-fab,.dsh-c2v-overlay,.dsh-c2v-selection-bubble,.dsh-c2v-toast,.dsh-c2v-pick-banner,.dsh-c2v-pick-highlight,.dsh-c2v-pick-similar') !== null
         }
 
-        function pickerMove(event) {
-          if (!pickerState) return
-          const target = event.target instanceof Element ? event.target : null
-          if (!target || isOwnUiNode(target)) {
-            pickerState.hover = null
-            pickerState.highlight.style.display = 'none'
-            pickerState.label.textContent = 'Rê chuột lên phần tử cần giữ nguyên · Esc để huỷ'
+        function similarGroupEnabled() {
+          return Boolean(pickerState && (pickerState.groupMode !== pickerState.altHeld))
+        }
+
+        function pickerGroup(picker) {
+          const target = picker && picker.hover
+          if (!target) return { selector: null, matches: [] }
+          try {
+            return similarGroupFor(target)
+          } catch {
+            return { selector: null, matches: [] }
+          }
+        }
+
+        function hideSimilarHighlights(picker) {
+          if (!picker || !picker.similarHighlights) return
+          for (const node of picker.similarHighlights) node.remove()
+          picker.similarHighlights = []
+        }
+
+        function showSimilarHighlights(picker, group) {
+          hideSimilarHighlights(picker)
+          if (!similarGroupEnabled() || !picker.hover || group.matches.length <= 1) return
+          const limit = Math.min(group.matches.length, 200)
+          for (let index = 0; index < limit; index += 1) {
+            const element = group.matches[index]
+            if (element === picker.hover) continue
+            const rect = element.getBoundingClientRect()
+            if (!(rect.width > 0 || rect.height > 0)) continue
+            const box = document.createElement('div')
+            box.className = 'dsh-c2v-pick-similar'
+            box.setAttribute('data-atz-ignore', '')
+            box.style.left = `${rect.left}px`
+            box.style.top = `${rect.top}px`
+            box.style.width = `${Math.max(0, rect.width)}px`
+            box.style.height = `${Math.max(0, rect.height)}px`
+            document.body.appendChild(box)
+            picker.similarHighlights.push(box)
+          }
+        }
+
+        function updatePickerBanner(picker) {
+          if (!picker) return
+          const target = picker.hover
+          const group = target ? pickerGroup(picker) : { selector: null, matches: [] }
+          const repeated = group.matches.length > 1
+          const groupActive = repeated && similarGroupEnabled()
+          let text
+          if (target) {
+            text = describePickTarget(target)
+            if (repeated) {
+              text += ` · ${group.matches.length} phần tử giống nhau`
+              text += groupActive
+                ? ' · đang chọn cả nhóm (Alt/nút để chọn 1)'
+                : ' · chỉ chọn 1 phần tử (Alt/nút để chọn cả nhóm)'
+            } else {
+              text += ' · bấm để loại trừ'
+            }
+          } else if (picker.pickedCount > 0) {
+            text = `Đã chọn ${picker.pickedCount} phần tử · bấm tiếp để chọn nữa · Enter/Esc để xong · Backspace bỏ chọn cuối`
+          } else {
+            text = 'Rê chuột lên phần tử cần giữ nguyên · Esc để huỷ'
+          }
+          if (picker.flash && target) text += ` · ${picker.flash}`
+          picker.label.textContent = text
+          picker.flash = ''
+          if (picker.groupButton) {
+            picker.groupButton.disabled = !repeated || target === null
+            picker.groupButton.textContent = repeated ? `Cả nhóm (${group.matches.length})` : 'Cả nhóm'
+            picker.groupButton.classList.toggle('is-active', groupActive)
+            picker.groupButton.setAttribute('aria-pressed', String(groupActive))
+          }
+          if (picker.undoButton) picker.undoButton.disabled = picker.history.length === 0
+          if (picker.doneButton) picker.doneButton.textContent = picker.pickedCount > 0 ? `Xong (${picker.pickedCount})` : 'Huỷ'
+          picker.banner.setAttribute('data-picked', String(picker.pickedCount))
+          showSimilarHighlights(picker, group)
+        }
+
+        function paintPickerTarget(picker, target) {
+          const highlight = picker.highlight
+          if (!target) {
+            highlight.style.display = 'none'
             return
           }
-          if (target === pickerState.hover) return
-          pickerState.hover = target
           const rect = target.getBoundingClientRect()
-          const highlight = pickerState.highlight
           const visible = rect.width > 0 || rect.height > 0
           highlight.style.display = visible ? 'block' : 'none'
           highlight.style.left = `${rect.left}px`
           highlight.style.top = `${rect.top}px`
           highlight.style.width = `${Math.max(0, rect.width)}px`
           highlight.style.height = `${Math.max(0, rect.height)}px`
-          pickerState.label.textContent = `${describePickTarget(target)} — bấm để hoàn nguyên & loại trừ · Esc huỷ`
+        }
+
+        function refreshPickerPreview(picker) {
+          if (!picker) return
+          paintPickerTarget(picker, picker.hover)
+          updatePickerBanner(picker)
+        }
+
+        function pickerMove(event) {
+          if (!pickerState) return
+          const target = event.target instanceof Element ? event.target : null
+          pickerState.altHeld = Boolean(event.altKey)
+          // Keep the last page target while the pointer is over the banner so
+          // its "Cả nhóm" button applies to the element just hovered.
+          if (target && target.closest('.dsh-c2v-pick-banner')) return
+          if (!target || isOwnUiNode(target)) {
+            if (pickerState.hover !== null || pickerState.similarHighlights.length > 0) {
+              pickerState.hover = null
+              refreshPickerPreview(pickerState)
+            }
+            return
+          }
+          if (target === pickerState.hover) return
+          pickerState.hover = target
+          pickerState.flash = ''
+          refreshPickerPreview(pickerState)
         }
 
         function pickerClick(event) {
           if (!pickerState) return
           const target = event.target instanceof Element ? event.target : null
+          // Banner controls are part of the picker UI: let their own click
+          // handlers run instead of swallowing the event in the capture phase.
+          if (target && target.closest('.dsh-c2v-pick-banner')) return
           event.preventDefault()
           event.stopImmediatePropagation()
           if (isOwnUiNode(target)) {
-            if (target.closest('.dsh-c2v-fab')) stopPicker()
+            if (target.closest('.dsh-c2v-fab')) finishPicker()
             return
           }
           if (!target || !target.isConnected) return
-          finishPick(target)
+          pickerState.altHeld = Boolean(event.altKey)
+          pickTarget(target)
+        }
+
+        function pickerPointerDown(event) {
+          if (!pickerState) return
+          const target = event.target instanceof Element ? event.target : null
+          if (target && target.closest('.dsh-c2v-pick-banner')) return
+          event.preventDefault()
+          event.stopImmediatePropagation()
         }
 
         function pickerKey(event) {
-          if (event.key !== 'Escape') return
-          event.preventDefault()
-          event.stopImmediatePropagation()
-          stopPicker()
-          notify('Đã huỷ chế độ chọn phần tử.')
+          if (!pickerState) return
+          if (event.key === 'Escape' || event.key === 'Enter') {
+            event.preventDefault()
+            event.stopImmediatePropagation()
+            finishPicker()
+            return
+          }
+          if (event.key === 'Backspace' && pickerState.history.length > 0) {
+            event.preventDefault()
+            event.stopImmediatePropagation()
+            undoLastPick()
+            return
+          }
+          if (event.key === 'Alt') {
+            pickerState.altHeld = true
+            refreshPickerPreview(pickerState)
+          }
+        }
+
+        function pickerKeyUp(event) {
+          if (!pickerState || event.key !== 'Alt') return
+          pickerState.altHeld = false
+          refreshPickerPreview(pickerState)
         }
 
         function stopPicker() {
           if (!pickerState) return
           document.removeEventListener('mousemove', pickerMove, true)
           document.removeEventListener('click', pickerClick, true)
+          document.removeEventListener('mousedown', pickerPointerDown, true)
           window.removeEventListener('keydown', pickerKey, true)
+          window.removeEventListener('keyup', pickerKeyUp, true)
           document.documentElement.classList.remove('dsh-c2v-picking')
+          hideSimilarHighlights(pickerState)
           pickerState.highlight.remove()
           pickerState.banner.remove()
           pickerState = null
+        }
+
+        function finishPicker() {
+          if (!pickerState) return
+          const pickedCount = pickerState.pickedCount
+          const reverted = pickerState.reverted
+          stopPicker()
+          if (pickedCount === 0) {
+            notify('Đã huỷ chế độ chọn phần tử.')
+            return
+          }
+          const summary = `Đã loại trừ ${pickedCount} phần tử${reverted > 0 ? ` và hoàn nguyên ${reverted} đoạn` : ''}. Lần sau sẽ không dịch lại các phần tử này.`
+          setStatus(summary)
+          notify(summary, 5200)
+        }
+
+        function undoLastPick() {
+          if (!pickerState || pickerState.history.length === 0) return
+          const last = pickerState.history.pop()
+          pickerState.pickedCount = Math.max(0, pickerState.pickedCount - 1)
+          pickerState.reverted = Math.max(0, pickerState.reverted - last.reverted)
+          commitExclusions(last.textsBefore, last.selectorsBefore)
+          persistExclusions()
+          fillExclusions()
+          setStatus('Đã bỏ chọn phần tử cuối cùng.')
+          refreshPickerPreview(pickerState)
+        }
+
+        function pickTarget(target) {
+          if (!pickerState) return
+          let group = { selector: null, matches: [] }
+          try {
+            group = similarGroupFor(target)
+          } catch {}
+          const useGroup = pickerState.groupMode !== pickerState.altHeld
+            && group.selector !== null && group.matches.length > 1
+          const selector = useGroup ? group.selector : buildSelector(target)
+          if (state.excludedSelectors.includes(selector)) {
+            pickerState.flash = 'phần tử này đã được loại trừ'
+            refreshPickerPreview(pickerState)
+            return
+          }
+          const textsBefore = state.excludedTexts.slice()
+          const selectorsBefore = state.excludedSelectors.slice()
+          const reverted = commitExclusions(textsBefore, [...selectorsBefore, selector])
+          pickerState.history.push({ textsBefore, selectorsBefore, reverted })
+          pickerState.pickedCount += 1
+          pickerState.reverted += reverted
+          pickerState.flash = useGroup
+            ? `đã chọn cả nhóm ${group.matches.length} phần tử`
+            : 'đã loại trừ 1 phần tử'
+          similarGroupCache = new WeakMap()
+          persistExclusions()
+          fillExclusions()
+          setStatus(
+            useGroup
+              ? `Đã chọn cả nhóm ${group.matches.length} phần tử giống nhau${reverted > 0 ? ` (hoàn nguyên ${reverted} đoạn)` : ''}.`
+              : `Đã loại trừ 1 phần tử${reverted > 0 ? ` (hoàn nguyên ${reverted} đoạn)` : ''}.`,
+          )
+          // The target's translated text may have just been reverted; keep the
+          // preview aligned with the current DOM and wait for the next pick.
+          if (pickerState.hover && !pickerState.hover.isConnected) pickerState.hover = null
+          refreshPickerPreview(pickerState)
         }
 
         function startPicker() {
@@ -1540,6 +1830,7 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
           try {
             window.getSelection()?.removeAllRanges()
           } catch {}
+          similarGroupCache = new WeakMap()
           const highlight = document.createElement('div')
           highlight.className = 'dsh-c2v-pick-highlight'
           highlight.setAttribute('data-atz-ignore', '')
@@ -1551,28 +1842,62 @@ einstellungen datei dateien sprache fehler speichern abbrechen löschen suchen s
           const title = document.createElement('b')
           title.textContent = 'Chọn phần tử cần giữ nguyên'
           const label = document.createElement('span')
+          label.className = 'dsh-c2v-pick-label'
           label.textContent = 'Rê chuột lên phần tử cần giữ nguyên · Esc để huỷ'
-          banner.append(title, label)
+          const actions = document.createElement('div')
+          actions.className = 'dsh-c2v-pick-actions'
+          const groupButton = document.createElement('button')
+          groupButton.type = 'button'
+          groupButton.className = 'dsh-c2v-pick-btn'
+          groupButton.textContent = 'Cả nhóm'
+          groupButton.disabled = true
+          groupButton.title = 'Bật/tắt chọn tất cả phần tử cùng dạng (Alt để đảo khi bấm)'
+          const undoButton = document.createElement('button')
+          undoButton.type = 'button'
+          undoButton.className = 'dsh-c2v-pick-btn'
+          undoButton.textContent = 'Bỏ chọn cuối'
+          undoButton.disabled = true
+          const doneButton = document.createElement('button')
+          doneButton.type = 'button'
+          doneButton.className = 'dsh-c2v-pick-btn is-active'
+          doneButton.textContent = 'Huỷ'
+          const hint = document.createElement('span')
+          hint.className = 'dsh-c2v-pick-hint'
+          hint.textContent = 'Enter/Esc xong · Backspace bỏ chọn cuối'
+          actions.append(groupButton, undoButton, doneButton, hint)
+          banner.append(title, label, actions)
           document.body.appendChild(banner)
-          pickerState = { hover: null, highlight, banner, label }
+          pickerState = {
+            hover: null, highlight, banner, label, groupButton, undoButton, doneButton,
+            similarHighlights: [], history: [], pickedCount: 0, reverted: 0,
+            groupMode: true, altHeld: false, flash: '',
+          }
+          groupButton.addEventListener('click', (event) => {
+            event.preventDefault()
+            event.stopPropagation()
+            if (!pickerState) return
+            const group = pickerState.hover ? pickerGroup(pickerState) : { matches: [] }
+            if (group.matches.length <= 1) return
+            pickerState.groupMode = !pickerState.groupMode
+            refreshPickerPreview(pickerState)
+          })
+          undoButton.addEventListener('click', (event) => {
+            event.preventDefault()
+            event.stopPropagation()
+            undoLastPick()
+          })
+          doneButton.addEventListener('click', (event) => {
+            event.preventDefault()
+            event.stopPropagation()
+            finishPicker()
+          })
           document.documentElement.classList.add('dsh-c2v-picking')
           document.addEventListener('mousemove', pickerMove, true)
           document.addEventListener('click', pickerClick, true)
+          document.addEventListener('mousedown', pickerPointerDown, true)
           window.addEventListener('keydown', pickerKey, true)
-        }
-
-        function finishPick(target) {
-          const selector = buildSelector(target)
-          stopPicker()
-          // Element picking excludes the element itself (CSS selector), not its
-          // text everywhere else. Use the selection bubble for phrase-level rules.
-          const reverted = commitExclusions([...state.excludedTexts], [...state.excludedSelectors, selector])
-          persistExclusions()
-          fillExclusions()
-          if (overlay && overlay.style.display !== 'none') setStatus(`Đã hoàn nguyên ${reverted} đoạn và loại trừ phần tử ${shortSelector(selector)}.`)
-          notify(reverted
-            ? `Đã hoàn nguyên ${reverted} đoạn và loại trừ phần tử ${shortSelector(selector)}. Lần sau sẽ không dịch lại phần tử này.`
-            : `Đã loại trừ phần tử ${shortSelector(selector)} (bên trong chưa có bản dịch nào để hoàn nguyên). Lần sau sẽ không dịch lại.`, 5200)
+          window.addEventListener('keyup', pickerKeyUp, true)
+          refreshPickerPreview(pickerState)
         }
 
         function applyManualExclusions() {
